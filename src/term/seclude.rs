@@ -133,7 +133,10 @@ fn env_in(p: &Profile, real: &Path, homes: &Path) -> io::Result<Vec<(OsString, O
     // `claude_shim`), so its config and sessions keep one path.
     let private = |k: &str| p.home.private.iter().any(|s| s == k);
     if !private(".claude") && !private(".claude.json") {
-        let shim = claude_shim(homes)?;
+        let all = profile::folder()
+            .map(|d| profile::load_all(&d).0)
+            .unwrap_or_default();
+        let shim = claude_shim(real, homes, &all)?;
         if let Some(z) = std::env::var_os("ZDOTDIR") {
             env.push(("ODEK_ZDOTDIR".into(), z));
         }
@@ -177,7 +180,7 @@ fn own_env(p: &Profile, real: &Path, home: Option<&Path>) -> Vec<(OsString, OsSt
 /// second path, and sessions saved under one fail to open from the other.
 /// Its Bash commands still get the profile's home (via `CLAUDE_ENV_FILE`), so
 /// logins such as railway and aws stay with the profile there too.
-fn claude_shim(homes: &Path) -> io::Result<PathBuf> {
+fn claude_shim(real: &Path, homes: &Path, all: &[Profile]) -> io::Result<PathBuf> {
     let dir = homes.join(".zsh");
     std::fs::create_dir_all(&dir)?;
     let env_file = dir.join("claude-env.sh");
@@ -196,11 +199,103 @@ fi
 "#,
         env = profile::command_line(&[env_file.to_string_lossy().into_owned()]),
     );
-    let env = "# Written by odek: run before each of Claude Code's Bash commands.\n\
-               [ -n \"$ODEK_GROUP_HOME\" ] && export HOME=\"$ODEK_GROUP_HOME\"\n";
     write_if_changed(&dir.join(".zshenv"), &zshenv)?;
-    write_if_changed(&env_file, env)?;
+    write_if_changed(&env_file, &env_script(real, homes, all))?;
     Ok(dir)
+}
+
+/// `claude-env.sh`: the home for Claude Code's Bash commands. Background
+/// sessions all run under one Claude daemon, which keeps the environment of
+/// whichever group's `claude` started it, so `$ODEK_GROUP_HOME` can name
+/// another group's home. The folder the command runs in decides first: the
+/// home of the profile whose pane folder holds it (the deepest one wins).
+/// Only outside every profile's folders does the inherited home count.
+fn env_script(real: &Path, homes: &Path, all: &[Profile]) -> String {
+    let mut by_dir: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut clash: Vec<PathBuf> = Vec::new();
+    for p in all {
+        let private = |k: &str| p.home.private.iter().any(|s| s == k);
+        if private(".claude") || private(".claude.json") {
+            continue; // its Claude Code runs in its own home, not through here
+        }
+        let home = if p.home.seclude {
+            homes.join(folder_name(&p.name))
+        } else {
+            real.to_path_buf()
+        };
+        for tab in &p.tabs {
+            for dir in pane_dirs(&tab.layout) {
+                let dir = expand_in(real, dir);
+                // Home itself (or /) holds everything: no clue to a profile.
+                if dir == real || dir.parent().is_none() || !dir.is_absolute() {
+                    continue;
+                }
+                match by_dir.iter().find(|(d, _)| *d == dir) {
+                    Some((_, h)) if *h != home => clash.push(dir),
+                    Some(_) => {}
+                    None => by_dir.push((dir, home.clone())),
+                }
+            }
+        }
+    }
+    // A folder two profiles both open says nothing either way.
+    by_dir.retain(|(d, _)| !clash.contains(d));
+    // Deepest first, so a profile on a subfolder beats one on its parent.
+    by_dir.sort_by(|a, b| {
+        let depth = |p: &Path| p.components().count();
+        depth(&b.0).cmp(&depth(&a.0)).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut out = String::from(
+        "# Written by odek: run before each of Claude Code's Bash commands.\n\
+         # The folder picks the profile's home; the inherited one is the fallback.\n\
+         case \"$PWD/\" in\n",
+    );
+    for (dir, home) in &by_dir {
+        // The folder as written and, through any symlink, as `pwd` may say it.
+        let mut forms = vec![dir.clone()];
+        if let Ok(c) = std::fs::canonicalize(dir)
+            && c != *dir
+        {
+            forms.push(c);
+        }
+        let patterns: Vec<String> = forms
+            .iter()
+            .map(|d| format!("{}*", profile::command_line(&[format!("{}/", d.display())])))
+            .collect();
+        let home = home.to_string_lossy().into_owned();
+        out.push_str(&format!(
+            "  {}) export HOME={} ;;\n",
+            patterns.join("|"),
+            profile::command_line(&[home]),
+        ));
+    }
+    out.push_str("  *) [ -n \"$ODEK_GROUP_HOME\" ] && export HOME=\"$ODEK_GROUP_HOME\" ;;\nesac\n");
+    out
+}
+
+/// Every pane's folder in a tab, as written.
+fn pane_dirs(l: &profile::Layout) -> Vec<&str> {
+    match l {
+        profile::Layout::Pane { dir, .. } => vec![dir.as_str()],
+        profile::Layout::Split { first, second, .. } => {
+            let mut v = pane_dirs(first);
+            v.extend(pane_dirs(second));
+            v
+        }
+    }
+}
+
+/// `~` and `~/…` against the real home, trailing slashes dropped.
+fn expand_in(real: &Path, dir: &str) -> PathBuf {
+    let dir = dir.trim();
+    let p = match dir {
+        "" | "~" => real.to_path_buf(),
+        _ => match dir.strip_prefix("~/") {
+            Some(rest) => real.join(rest),
+            None => PathBuf::from(dir),
+        },
+    };
+    p.components().collect()
 }
 
 fn write_if_changed(path: &Path, text: &str) -> io::Result<()> {
@@ -323,12 +418,115 @@ mod tests {
         assert!(zshenv.contains(&shim.join("claude-env.sh").to_string_lossy().into_owned()));
         let env_file = std::fs::read_to_string(shim.join("claude-env.sh")).unwrap();
         assert!(env_file.contains("export HOME=\"$ODEK_GROUP_HOME\""));
+        assert!(env_file.contains("case \"$PWD/\" in"));
         // A profile keeping Claude Code apart keeps its own home for it.
         let p = profile(Home {
             private: vec![".claude".into()],
             ..Home::default()
         });
         assert_eq!(get(&env_in(&p, &root, &homes).unwrap(), "ZDOTDIR"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn with_dirs(name: &str, dirs: &[&str], home: Home) -> Profile {
+        let pane = |d: &str| profile::Layout::Pane {
+            dir: d.into(),
+            run: None,
+            focused: false,
+        };
+        let tabs = dirs
+            .iter()
+            .map(|d| profile::ProfileTab {
+                name: None,
+                layout: pane(d),
+            })
+            .collect();
+        Profile {
+            name: name.into(),
+            open_at_launch: false,
+            tabs,
+            home,
+        }
+    }
+
+    /// HOME after sourcing `script` in `pwd` with `group` inherited.
+    fn home_after(script: &str, pwd: &Path, group: &str) -> String {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("{script}\nprintf %s \"$HOME\""))
+            .current_dir(pwd)
+            .env("HOME", "/inherited-real")
+            .env("ODEK_GROUP_HOME", group)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn the_folder_picks_the_home_not_the_daemon() {
+        let root = tmp("byfolder");
+        let real = root.join("real");
+        let homes = root.join("homes");
+        for d in [
+            "Developer/personal/odek",
+            "Developer/aiconec",
+            "Developer/both",
+            "notes",
+        ] {
+            std::fs::create_dir_all(real.join(d)).unwrap();
+        }
+        let all = [
+            with_dirs(
+                "Personal",
+                &["~/Developer/personal", "~", "~/Developer/both"],
+                Home::default(),
+            ),
+            with_dirs(
+                "Aiconec",
+                &["~/Developer/aiconec/", "~/Developer/both"],
+                Home::default(),
+            ),
+            with_dirs(
+                "Odek",
+                &["~/Developer/personal/odek"],
+                Home {
+                    seclude: false,
+                    ..Home::default()
+                },
+            ),
+            with_dirs(
+                "Apart",
+                &["~/notes"],
+                Home {
+                    private: vec![".claude".into()],
+                    ..Home::default()
+                },
+            ),
+        ];
+        let script = env_script(&real, &homes, &all);
+        let aiconec = homes.join("Aiconec").display().to_string();
+        let personal = homes.join("Personal").display().to_string();
+        // A session started by an Aiconec daemon, working in a Personal folder.
+        assert_eq!(
+            home_after(&script, &real.join("Developer/personal"), &aiconec),
+            personal
+        );
+        assert_eq!(
+            home_after(&script, &real.join("Developer/aiconec"), &personal),
+            aiconec
+        );
+        // The deepest folder wins: a non-secluded profile gets the real home.
+        assert_eq!(
+            home_after(&script, &real.join("Developer/personal/odek"), &aiconec),
+            real.display().to_string()
+        );
+        // Home itself, a folder two profiles share, and a profile keeping
+        // Claude Code apart all leave the inherited home.
+        for d in ["", "Developer/both", "notes"] {
+            assert_eq!(home_after(&script, &real.join(d), &aiconec), aiconec);
+        }
+        // Nothing inherited and no profile folder: HOME stays as it was.
+        assert_eq!(home_after(&script, &real.join("notes"), ""), "/inherited-real");
         let _ = std::fs::remove_dir_all(&root);
     }
 
